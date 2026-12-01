@@ -7,22 +7,14 @@
 #include <time.h>
 #include <stdbool.h>
 #include <errno.h>
-#include <string.h>
 
 #define AUTHOR "Jada Burton"
 
 #define NUM_INGREDIENTS 9
-#define NUM_LEAVES 3            /* indexes 0..2 are tea leaves */
-#define NUM_OTHERS (NUM_INGREDIENTS - NUM_LEAVES)
-#define NUM_SUPPLIERS NUM_INGREDIENTS
+#define NUM_LEAVES 3          /* ingredients 0, 1, 2 are tea leaves */
+#define NUM_SUPPLIERS 9
 #define NUM_ENTHUSIASTS 18
 #define INITIAL_POUCHES 4
-#define MIN_RESTOCK 1
-#define MAX_RESTOCK 10
-#define MIN_RECIPES 15
-#define MAX_RECIPES 25
-#define MAX_LEAVES_PER_RECIPE 2
-#define MAX_OTHERS_PER_RECIPE 4
 
 #define RED "\033[0;31m"
 #define GREEN "\033[0;92m"
@@ -30,111 +22,81 @@
 #define BLUE "\033[0;94m"
 #define RESET "\033[0m"
 
-static const char *const ingredient_name[NUM_INGREDIENTS] = {
+const char *ingredient_name[NUM_INGREDIENTS] = {
     "white tea leaf", "green tea leaf", "oolong",
     "chamomile", "peppermint oil", "hibiscus",
     "puffed rice", "spice", "dried berries"
 };
 
-/* Shared state. Everything below is protected by table_lock. */
-static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
-static int pouches[NUM_INGREDIENTS];           /* pouches on the table */
-static int waiting[NUM_INGREDIENTS];           /* enthusiasts blocked on it */
-static bool restock_requested[NUM_INGREDIENTS];/* supplier already asked */
-static bool shutting_down = false;
-static int fixed_recipes = 0;   /* 0 = random 15..25 recipes per enthusiast */
+/* ---------- Global shared data (protected by table_lock) ---------- */
+pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+int pouches[NUM_INGREDIENTS];             /* pouches on the table */
+int waiting[NUM_INGREDIENTS];             /* enthusiasts waiting for an ingredient */
+bool restock_requested[NUM_INGREDIENTS];  /* true if supplier was already woken */
+bool done = false;                        /* set when all enthusiasts finish */
+int fixed_recipes = 0;                    /* 0 = random 15..25 recipes */
 
-/* supplier_wake[i]: an enthusiast posts it to wake supplier i.
- * pouch_ready[i]:   supplier i posts it once per waiting enthusiast. */
-static sem_t supplier_wake[NUM_INGREDIENTS];
-static sem_t pouch_ready[NUM_INGREDIENTS];
+/* supplier_wake[i]: enthusiasts post this to wake supplier i
+ * pouch_ready[i]:   supplier i posts this once for each waiting enthusiast */
+sem_t supplier_wake[NUM_INGREDIENTS];
+sem_t pouch_ready[NUM_INGREDIENTS];
 
-struct recipe {
-    int count;
-    int item[NUM_INGREDIENTS];
-};
-
-/* Return a value in [low, high] using a per-thread seed. */
-static int random_between(unsigned int *seed, int low, int high)
+/* Returns a random number from low to high (inclusive) */
+int random_between(unsigned int *seed, int low, int high)
 {
-    return low + (int)(rand_r(seed) % (unsigned int)(high - low + 1));
+    return low + rand_r(seed) % (high - low + 1);
 }
 
-/* Pick 'count' distinct indexes from first..first+n-1, in random order. */
-static void pick_distinct(unsigned int *seed, int first, int n, int count,
-                          int *out)
-{
-    int pool[NUM_INGREDIENTS];
-    int i;
-
-    for (i = 0; i < n; i++)
-        pool[i] = first + i;
-    for (i = 0; i < count; i++) {
-        int j = i + (int)(rand_r(seed) % (unsigned int)(n - i));
-        int tmp = pool[i];
-
-        pool[i] = pool[j];
-        pool[j] = tmp;
-        out[i] = pool[i];
-    }
-}
-
-/* A recipe has 1-2 different tea leaves followed by 1-4 other ingredients. */
-static void make_recipe(unsigned int *seed, struct recipe *r)
-{
-    int leaves = random_between(seed, 1, MAX_LEAVES_PER_RECIPE);
-    int others = random_between(seed, 1, MAX_OTHERS_PER_RECIPE);
-
-    pick_distinct(seed, 0, NUM_LEAVES, leaves, r->item);
-    pick_distinct(seed, NUM_LEAVES, NUM_OTHERS, others, r->item + leaves);
-    r->count = leaves + others;
-}
-
-/* Take one pouch of ingredient i, waiting for its supplier if none is left. */
-static void take_ingredient(int id, int i)
+/* Enthusiast takes one pouch of ingredient i. If there are none, it wakes
+ * the supplier and waits until the supplier adds more. */
+void take_ingredient(int id, int i)
 {
     pthread_mutex_lock(&table_lock);
+
     while (pouches[i] == 0) {
-        /* Inform the supplier (once) and wait until it restocks. The mutex
-         * is released before blocking so the supplier can always get in. */
-nano tea-enthusiasts.c        if (!restock_requested[i]) {
+        /* Wake the supplier only once, even if many enthusiasts wait */
+        if (restock_requested[i] == false) {
             restock_requested[i] = true;
             sem_post(&supplier_wake[i]);
         }
         waiting[i]++;
-        pthread_mutex_unlock(&table_lock);
-        sem_wait(&pouch_ready[i]);
+        pthread_mutex_unlock(&table_lock);   /* unlock BEFORE sleeping */
+        sem_wait(&pouch_ready[i]);           /* wait for the supplier */
         pthread_mutex_lock(&table_lock);
     }
+
     pouches[i]--;
-    printf(YELLOW "Enthusiast %d took %s (%d left)" RESET "\n", id,
-           ingredient_name[i], pouches[i]);
+    printf(YELLOW "Enthusiast %d took %s (%d left)" RESET "\n",
+           id, ingredient_name[i], pouches[i]);
     pthread_mutex_unlock(&table_lock);
 }
 
-static void *supplier(void *arg)
+void *supplier(void *arg)
 {
-    int i = *(const int *)arg;
-    unsigned int seed = (unsigned int)time(NULL) ^ (unsigned int)(i * 7919 + 1);
+    int i = *(int *)arg;
+    unsigned int seed = time(NULL) + i * 100;
+    int added;
 
-    for (;;) {
-        sem_wait(&supplier_wake[i]);    /* sleep until the table is empty */
+    while (1) {
+        sem_wait(&supplier_wake[i]);   /* sleep until an enthusiast needs me */
+
         pthread_mutex_lock(&table_lock);
-        if (shutting_down) {
+        if (done == true) {
             pthread_mutex_unlock(&table_lock);
             break;
         }
+
         printf(BLUE "Supplier of %s woke up to restock" RESET "\n",
                ingredient_name[i]);
-        {
-            int added = random_between(&seed, MIN_RESTOCK, MAX_RESTOCK);
 
-            pouches[i] += added;
-            printf(RED "Supplier added %d %s pouches to the table (now %d)"
-                   RESET "\n", added, ingredient_name[i], pouches[i]);
-        }
+        added = random_between(&seed, 1, 10);
+        pouches[i] = pouches[i] + added;
+        printf(RED "Supplier added %d %s pouches to the table (now %d)" RESET "\n",
+               added, ingredient_name[i], pouches[i]);
+
         restock_requested[i] = false;
-        /* Wake every enthusiast that was waiting for this ingredient. */
+
+        /* Tell every waiting enthusiast that pouches are available */
         while (waiting[i] > 0) {
             waiting[i]--;
             sem_post(&pouch_ready[i]);
@@ -144,48 +106,78 @@ static void *supplier(void *arg)
     return NULL;
 }
 
-static void *enthusiast(void *arg)
+void *enthusiast(void *arg)
 {
-    int id = *(const int *)arg;
-    unsigned int seed = (unsigned int)time(NULL) ^ (unsigned int)(id * 104729);
-    int total = fixed_recipes > 0
-                    ? fixed_recipes
-                    : random_between(&seed, MIN_RECIPES, MAX_RECIPES);
-    int n, k;
+    int id = *(int *)arg;
+    unsigned int seed = time(NULL) + id * 1000;
+    int total, n, k;
+    int num_leaves, num_others;
+    int recipe[6];        /* at most 2 leaves + 4 others */
+    int count, item, j;
+    bool repeat;
+
+    if (fixed_recipes > 0)
+        total = fixed_recipes;
+    else
+        total = random_between(&seed, 15, 25);
 
     for (n = 1; n <= total; n++) {
-        struct recipe r;
-        char line[256];
-        size_t len = 0;
 
-        make_recipe(&seed, &r);
+        /* ----- Build a random recipe ----- */
+        num_leaves = random_between(&seed, 1, 2);
+        num_others = random_between(&seed, 1, 4);
+        count = 0;
 
-        /* Build the message first so it is printed in one piece. */
-        line[0] = '\0';
-        for (k = 0; k < r.count; k++)
-            len += (size_t)snprintf(line + len, sizeof(line) - len, "%s%s",
-                                    k ? ", " : "", ingredient_name[r.item[k]]);
+        /* pick different tea leaves (ingredients 0..2) */
+        while (count < num_leaves) {
+            item = random_between(&seed, 0, NUM_LEAVES - 1);
+            repeat = false;
+            for (j = 0; j < count; j++) {
+                if (recipe[j] == item)
+                    repeat = true;
+            }
+            if (repeat == false) {
+                recipe[count] = item;
+                count++;
+            }
+        }
+
+        /* pick different other ingredients (ingredients 3..8) */
+        while (count < num_leaves + num_others) {
+            item = random_between(&seed, NUM_LEAVES, NUM_INGREDIENTS - 1);
+            repeat = false;
+            for (j = num_leaves; j < count; j++) {
+                if (recipe[j] == item)
+                    repeat = true;
+            }
+            if (repeat == false) {
+                recipe[count] = item;
+                count++;
+            }
+        }
+
+        /* ----- Print the recipe on one line (lock keeps it together) ----- */
         pthread_mutex_lock(&table_lock);
-        printf("Enthusiast %d recipe %d/%d: %s\n", id, n, total, line);
+        printf("Enthusiast %d recipe %d/%d: ", id, n, total);
+        for (k = 0; k < count; k++) {
+            printf("%s", ingredient_name[recipe[k]]);
+            if (k < count - 1)
+                printf(", ");
+        }
+        printf("\n");
         pthread_mutex_unlock(&table_lock);
 
-        for (k = 0; k < r.count; k++)
-            take_ingredient(id, r.item[k]);
+        /* ----- Get each ingredient ----- */
+        for (k = 0; k < count; k++)
+            take_ingredient(id, recipe[k]);
 
         pthread_mutex_lock(&table_lock);
-        printf(GREEN "Enthusiast %d prepared tea %d/%d" RESET "\n", id, n,
-               total);
+        printf(GREEN "Enthusiast %d prepared tea %d/%d" RESET "\n", id, n, total);
         pthread_mutex_unlock(&table_lock);
 
-        usleep((useconds_t)(rand() % 5000));    /* drink the tea */
+        usleep(rand_r(&seed) % 5000);   /* drink the tea */
     }
     return NULL;
-}
-
-static void die(const char *what, int err)
-{
-    fprintf(stderr, "%s: %s\n", what, strerror(err));
-    exit(EXIT_FAILURE);
 }
 
 int main(int argc, char *argv[])
@@ -194,47 +186,45 @@ int main(int argc, char *argv[])
     pthread_t enthusiasts[NUM_ENTHUSIASTS];
     int supplier_id[NUM_SUPPLIERS];
     int enthusiast_id[NUM_ENTHUSIASTS];
-    int i, err;
+    int i;
 
-    srand((unsigned int)time(NULL));
+    /* optional: ./tea-enthusiasts 1  runs just 1 recipe per enthusiast */
     if (argc > 1)
         fixed_recipes = atoi(argv[1]);
 
-    printf("CS 370 Project 5 - Tea Enthusiast Problem - Solved by %s\n\n",
-           AUTHOR);
+    printf("CS 370 Project 5 - Tea Enthusiast Problem - Solved by %s\n", AUTHOR);
 
     for (i = 0; i < NUM_INGREDIENTS; i++) {
         pouches[i] = INITIAL_POUCHES;
-        if (sem_init(&supplier_wake[i], 0, 0) != 0 ||
-            sem_init(&pouch_ready[i], 0, 0) != 0)
-            die("sem_init", errno);
+        waiting[i] = 0;
+        restock_requested[i] = false;
+        sem_init(&supplier_wake[i], 0, 0);
+        sem_init(&pouch_ready[i], 0, 0);
         printf("Supplier of %s initialized with %d pouches\n",
                ingredient_name[i], INITIAL_POUCHES);
     }
-    printf("\n");
 
     for (i = 0; i < NUM_SUPPLIERS; i++) {
         supplier_id[i] = i;
-        err = pthread_create(&suppliers[i], NULL, supplier, &supplier_id[i]);
-        if (err != 0)
-            die("pthread_create (supplier)", err);
+        pthread_create(&suppliers[i], NULL, supplier, &supplier_id[i]);
     }
+
     for (i = 0; i < NUM_ENTHUSIASTS; i++) {
         enthusiast_id[i] = i + 1;
-        err = pthread_create(&enthusiasts[i], NULL, enthusiast,
-                             &enthusiast_id[i]);
-        if (err != 0)
-            die("pthread_create (enthusiast)", err);
+        pthread_create(&enthusiasts[i], NULL, enthusiast, &enthusiast_id[i]);
     }
 
-    /* Wait for the enthusiasts; the suppliers have no work left after that. */
+    /* Wait for all enthusiasts to finish */
     for (i = 0; i < NUM_ENTHUSIASTS; i++)
         pthread_join(enthusiasts[i], NULL);
+
     printf("All enthusiasts are done!\n");
 
+    /* Wake the suppliers one last time so they can exit */
     pthread_mutex_lock(&table_lock);
-    shutting_down = true;
+    done = true;
     pthread_mutex_unlock(&table_lock);
+
     for (i = 0; i < NUM_SUPPLIERS; i++)
         sem_post(&supplier_wake[i]);
     for (i = 0; i < NUM_SUPPLIERS; i++)
@@ -245,5 +235,6 @@ int main(int argc, char *argv[])
         sem_destroy(&pouch_ready[i]);
     }
     pthread_mutex_destroy(&table_lock);
+
     return 0;
 }
